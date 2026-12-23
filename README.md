@@ -1,106 +1,56 @@
-## Homework 4: Recursive DNS Resolver
+# Recursive-DNS-Resolver
 
-Your goal is to recreate the functionality of a recursive DNS resolver.
-Your program will not be allowed to perform any recursive queries (i.e.
-request that another server perform recursion for it); it must perform all
-recursion itself.
+A from-scratch recursive DNS resolver in Python (built on `dnspython`), implemented as a replacement for the `host` command — it starts at the root nameservers and performs every step of resolution itself, without ever delegating to another recursive resolver like `8.8.8.8`.
 
+## Overview
 
-### Getting Setup
+```bash
+python resolve.py yahoo.com
+```
 
-Most of what you'll need in this assignment is included in the `resolve.py`
-skeleton file included in this repo. You'll need to install
-the [dnspython](http://www.dnspython.org/) library though.  You can do so
-using [pip](https://pip.pypa.io/en/stable/).  In most cases you can
-do so by running one of the following commands on your system:
+prints the A, AAAA, and MX records for `yahoo.com` (plus CNAME chains where relevant) — but instead of asking a public DNS resolver to do the work, `resolve.py` queries one of the 13 hardcoded IANA root server IPs (`ROOT_SERVERS`) itself, follows referrals down through TLD and authoritative nameservers, and assembles the final answer.
 
- * `pip3 install dnspython`
- * `pip install dnspython`
- * `python -m pip install dnspython`
+Multiple domains can be looked up in one run:
+```bash
+python resolve.py first.com second.edu third.org
+```
 
-You're responsible for getting `dnspython` installed on your system.  If you
-have any problems getting the library installed, please ask on Piazza.
+## How resolution works (`lookup`)
 
+For a given `(name, record type)` query, `lookup()`:
 
-### The Assignment
+1. **Checks an exact-match cache** first — if this exact `(name, qtype)` has already been resolved, the cached response is returned with no network traffic at all.
+2. **Picks a starting point**: if any ancestor zone of the target name has already had its nameservers discovered (via the intermediate cache), it starts there instead of at the root — so resolving `illinois.edu` after `uic.edu` doesn't re-walk the root → `.edu` path from scratch.
+3. **Queries servers one at a time** (`query_servers`), using UDP with a 3-second timeout, and never retries a server that already failed or didn't respond.
+4. Based on each response:
+   - A direct **answer** is returned (after following any CNAME chain via `handle_answer`, recursing to resolve the alias's target).
+   - A **referral** (authority + additional/glue records) is followed to the next zone's nameservers. If glue A records are present, those IPs are queried directly; if a nameserver is "unglued" (no glue record), its own A record is resolved first (recursively, through the same `lookup` function) before it can be queried.
+   - An **SOA** in the authority section with no answer is treated as an authoritative "no such record" and returned as-is.
+   - **NXDOMAIN** short-circuits immediately.
+5. Recursion depth/loops are bounded with an `in_progress` set (so a name can't be resolved while it's already being resolved, and at most 10 lookups can be in flight at once) and failures degrade to a `SERVFAIL` response rather than raising an exception.
 
-You'll find a `resolve.py` file in your repo.  This file contains
-code that approximates the functionality of the `host` program.  The program
-takes a domain name, and returns a summary of DNS information about the domain.
-For example, given the domain "yahoo.com", `host` returns the "A", "AAAA"
-and "MX" records for the domain.  You can test this out by running
-the `resolve.py` command as so: `python resolve.py yahoo.com`.
+## Caching
 
-You can lookup multiple domains in the same execution by passing multiple
-domains to the program (e.g. `python resolve.py first.com second.edu third.org`).
+Two caches persist for the life of the process (stored as function attributes on `lookup`):
+- **`exact_cache`** — keyed by `(name, qtype)`; an identical repeated query (e.g. looking up `uic.edu` twice) is served from cache with zero additional queries.
+- **`intermediate_cache`** — keyed by zone name, storing the nameserver IPs discovered for that zone; this lets related lookups (e.g. `uic.edu` then `illinois.edu`) skip re-resolving shared ancestor zones like `.edu`.
 
-`resolve.py` currently queries a DNS server (`8.8.8.8`) to find information
-about domains.  That DNS server handles the recursive part of DNS for you
-(i.e. `8.8.8.8` by default doesn't know where to find `yahoo.com`, so it
-asks a root server, and the root server tells `8.8.8.8` where to find
-information about `.com`, so then `8.8.8.8` asks the new server where to
-find `yahoo.com`, etc.)
+## Error handling
 
-Your task in this assignment is to implement this recursive functionality
-on your own.  When your version of `resolve.py` is run, it will not
-query `8.8.8.8` (or any other recursive resolver).  Your `resolve.py` will
-query a root server itself, as well as performing any further needed
-queries.
+- All queries use a 3-second timeout and IPv4 only.
+- A server is queried at most once per lookup; non-responsive or erroring servers are skipped rather than retried.
+- All failure paths (timeouts, malformed responses, exhausted referral chains) resolve to a `SERVFAIL`-coded response instead of an unhandled exception, so the program never crashes or prints a stack trace — it just omits results it couldn't resolve.
 
-The IP addresses of the root servers are hard coded into the `resolve.py`
-in the global `ROOT_SERVERS` list. Your program should start by querying one
-of these servers. **A very good first step** in your solution will be
-to find where `8.8.8.8` is in the code currently, and make sure you instead
-query one of the root servers.
+## Files
 
+- `resolve.py` — the full resolver and CLI: `collect_results`, `lookup` (the recursive resolution engine), and `print_results`
 
-### Handling Errors
+## Requirements
 
-Your code should be able to handle cases where DNS servers are down or slow
-to respond. The
-[rules governing DNS and how to handle errors](https://tools.ietf.org/html/rfc1034)
-are very complex.  For the purposes of this assignment, we'll be using a
-simplified set of rules for handling errors.
+```bash
+pip install dnspython
+```
 
- * Use a timeout value of 3 seconds for all queries.  Any request taking
-   more than 3 seconds to respond should be treated as non-responsive.
- * You should exhaustively try all available servers when trying to answer
-   a query.  For example, if a request to a root server gives you
-   13 servers for the ".com" zone, you should try each of those 13 servers
-   before giving up.
- * If you receive an error or non-response from a server, you should not
-   retry the server.  Only query each server once.
- * Only query servers over IPv4.  You should not query servers over IPv6 when
-   trying to resolve domains.
+## Context
 
-Your code should never throw an exception.  Dumping a stacktrace is not
-an appropriate response for any query.  If you are unable to get a result
-for a domain, your code should not print nothing out.
-
-If you have any questions regarding how to handle errors and non-responsive
-servers, please ask on Piazza.
-
-
-### Grading
-
- * **15 points each**: Perform A record lookups without querying a recursive
-   nameserver (two tests, for a total of 30 possible points).
- * **10 points**: Perform lookups in the case of CNAME restarts (e.g.
-   `www.internic.net`).  **Note** that your code should run successfully even
-   when the CNAME returns no "Additional" section.
- * **10 points**: Perform lookups of "unglued" nameservers (e.g.
-   `www.yahoo.com.tw`)
- * **20 points**: Correctly handle errors, so that your code correctly
-   deals with non-responsive or slow servers.
- * **15 points**: Implement a caching system, so that exact duplicate lookups for
-   the same domain do not result in additional queries.  (e.g. running
-   `python resolve.py uic.edu uic.edu`, sould result in the same number of
-   queries as running `python resolve.py uic.edu`).
- * **15 points**: Implement a more sophisticated caching system, that caches
-   intermediate results too.  (e.g. if you run
-   `python resolve.py uic.edu illinois.edu`, you sould only query for `edu`
-   once).
-
-### Helpful Links
- * [TCP IP Guide](http://www.tcpipguide.com/free/t_TCPIPDomainNameSystemDNS.htm)
- * [IANA DNS Parameters](http://www.iana.org/assignments/dns-parameters/dns-parameters.xhtml)
+This was built as coursework in CS 450 on how DNS resolution actually works end-to-end — hardcoding only the root server addresses and manually implementing referral-following, glue/unglued nameserver handling, CNAME chasing, caching, and robust error handling that a typical recursive resolver performs under the hood.
